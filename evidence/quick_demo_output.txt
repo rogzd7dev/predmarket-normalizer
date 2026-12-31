@@ -1,0 +1,47 @@
+== Part 1: normalization into the unified L2 schema ==
+{
+ "platform": "polymarket",
+ "market_id": "1",
+ "slug": "rain-tomorrow",
+ "title": "Will it rain tomorrow?",
+ "outcome": "Yes",
+ "token_id": "111",
+ "timestamp": "2026-01-01T00:00:00+00:00",
+ "bids": [
+  {
+   "price": 0.39,
+   "size": 50.0
+  },
+  {
+   "price": 0.38,
+   "size": 100.0
+  }
+ ],
+ "asks": [
+  {
+   "price": 0.41,
+   "size": 30.0
+  },
+  {
+   "price": 0.42,
+   "size": 70.0
+  }
+ ],
+ "best_bid": 0.39,
+ "best_ask": 0.41,
+ "mid": 0.4,
+ "spread": 0.019999999999999962,
+ "best_bid_size": 50.0,
+ "best_ask_size": 30.0,
+ "quality_flags": [],
+ "source": "fixture://clob-book/111"
+}
+empty-book record quality_flags: ['EMPTY_BOOK', 'PLACEHOLDER_PRICE']
+normalization demo: OK
+
+== Part 2: NegRisk scan, closed group vs open group ==
+closed group: sum_best_ask=0.95 group_type=closed alert=True
+open group:   sum_best_ask=0.95 group_type=open alert=False
+negrisk demo: OK (open group correctly produced no alert)
+
+quick_demo: all assertions passed

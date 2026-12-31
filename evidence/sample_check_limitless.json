@@ -1,0 +1,21 @@
+{
+ "found": true,
+ "title": "US recession by end of 2026",
+ "tool_title_exact": "US recession by end of 2026?",
+ "slug": "us-recession-by-end-of-2026-1767804297592",
+ "collateral_decimals": 6,
+ "tool_best_bid_size": 500.0,
+ "tool_best_ask_size": 1000.0,
+ "api_raw_bid_size": 500000000,
+ "api_raw_bid_price": 0.003,
+ "api_bid_size_divided": 500.0,
+ "tool_bid_price": 0.003,
+ "bid_size_match": true,
+ "bid_price_match": true,
+ "api_raw_ask_size": 1000000000,
+ "api_raw_ask_price": 0.993,
+ "api_ask_size_divided": 1000.0,
+ "tool_ask_price": 0.993,
+ "ask_size_match": true,
+ "ask_price_match": true
+}

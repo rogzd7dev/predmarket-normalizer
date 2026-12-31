@@ -1,0 +1,12 @@
+.........error: [Errno 2] No such file or directory: '/nonexistent/nope.json'
+..error: HTTP 503 for https://gamma-api.polymarket.com/markets?limit=10&active=true&closed=false
+..............................................................
+----------------------------------------------------------------------
+Ran 73 tests in 0.019s
+
+OK
+{
+ "kind": "snapshot",
+ "record_count": 0
+}
+suite_exit=0

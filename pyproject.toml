@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "predmarket-normalizer"
+version = "0.1.0"
+description = "Read-only prediction market order book normalizer and NegRisk deviation monitor"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [
+    { name = "predmarket-normalizer contributors" },
+]
+keywords = ["prediction-markets", "order-book", "polymarket", "limitless", "negrisk"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Office/Business :: Financial",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/rogzd7dev/predmarket-normalizer"
+
+[tool.setuptools]
+packages = ["predmarket_normalizer"]
