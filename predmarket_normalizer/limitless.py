@@ -196,11 +196,13 @@ def convert_levels(levels, decimals):
     schema layer validates and floats the values; no float rounding
     is involved in the scaling itself. Levels whose size cannot be
     parsed pass through untouched and are dropped by the schema
-    layer's own validation.
+    layer's own validation, and so does a side that is not a list.
     """
+    if not isinstance(levels, list):
+        return levels
     factor = Decimal(10) ** int(decimals)
     converted = []
-    for lvl in levels or []:
+    for lvl in levels:
         if not isinstance(lvl, dict) or "size" not in lvl:
             converted.append(lvl)
             continue

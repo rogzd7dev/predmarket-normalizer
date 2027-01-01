@@ -248,7 +248,8 @@ def leg_best_ask_gamma(leg):
         value = float(ask)
     except (TypeError, ValueError):
         return None
-    if value <= 0 or value >= 1:
+    # Written so that NaN is rejected as well.
+    if not 0 < value < 1:
         return None
     return value
 
@@ -262,12 +263,15 @@ def best_ask_level(book):
     """
     if not isinstance(book, dict):
         return None
+    raw_asks = book.get("asks")
+    if not isinstance(raw_asks, list):
+        return None
     asks = []
-    for lvl in book.get("asks") or []:
+    for lvl in raw_asks:
         try:
             price = float(lvl["price"])
             size = float(lvl["size"])
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             continue
         if not math.isfinite(price) or not math.isfinite(size):
             continue

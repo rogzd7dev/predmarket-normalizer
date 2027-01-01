@@ -9,7 +9,8 @@ Read-only public endpoints:
 import json
 
 from .errors import NormalizeError
-from .schema import FLAG_BOOK_FETCH_FAILED, build_record
+from .schema import (FLAG_BOOK_FETCH_FAILED, build_record, epoch_ms_to_iso,
+                     finite_or_none)
 
 GAMMA_BASE = "https://gamma-api.polymarket.com"
 CLOB_BASE = "https://clob.polymarket.com"
@@ -17,22 +18,60 @@ CLOB_BASE = "https://clob.polymarket.com"
 # Gamma /events rejects oversized pages (HTTP 406 probed 2026-12-31 for
 # limit=100); 50 is the largest verified page size.
 EVENTS_PAGE_SIZE = 50
+# Gamma /markets silently cuts larger pages to 100 (probed 2027-01-01 with
+# limit=300), so more than 100 markets need paging.
+MARKETS_PAGE_SIZE = 100
 
 
 class PolymarketClient:
     def __init__(self, http):
         self._http = http
 
-    def fetch_markets(self, limit=100, neg_risk_only=False):
-        url = ("%s/markets?limit=%d&active=true&closed=false"
-               % (GAMMA_BASE, int(limit)))
-        if neg_risk_only:
-            url += "&neg_risk=true"
-        data = self._http.get_json(url)
-        if not isinstance(data, list):
-            raise NormalizeError("gamma markets payload is not a list",
-                                 error_type="malformed_payload")
-        return data
+    def _fetch_pages(self, path, limit, page_size, extra=""):
+        """Page through a Gamma list endpoint, up to limit entries.
+
+        The list can shift while it is being paged, which repeats
+        entries across pages. Entries are deduplicated by id (first
+        occurrence wins). A full page with nothing new before the limit
+        is reached raises NormalizeError (error_type "no_progress").
+        """
+        entries = []
+        seen_ids = set()
+        offset = 0
+        limit = int(limit)
+        page_limit = min(int(page_size), limit)
+        while len(entries) < limit:
+            url = ("%s/%s?limit=%d&offset=%d&active=true&closed=false%s"
+                   % (GAMMA_BASE, path, page_limit, offset, extra))
+            data = self._http.get_json(url)
+            if not isinstance(data, list):
+                raise NormalizeError("gamma %s payload is not a list" % path,
+                                     error_type="malformed_payload")
+            before = len(entries)
+            for entry in data:
+                entry_id = entry.get("id") if isinstance(entry, dict) \
+                    else None
+                if entry_id is not None:
+                    if str(entry_id) in seen_ids:
+                        continue
+                    seen_ids.add(str(entry_id))
+                entries.append(entry)
+            if len(data) < page_limit:
+                break
+            if len(entries) == before:
+                raise NormalizeError(
+                    "gamma %s page at offset %d added nothing new before "
+                    "the limit of %d was reached" % (path, offset, limit),
+                    error_type="no_progress")
+            offset += len(data)
+        return entries[:limit]
+
+    def fetch_markets(self, limit=100, neg_risk_only=False,
+                      page_size=MARKETS_PAGE_SIZE):
+        """Page through Gamma /markets and return up to limit markets."""
+        return self._fetch_pages(
+            "markets", limit, page_size,
+            extra="&neg_risk=true" if neg_risk_only else "")
 
     def fetch_events(self, limit=500, page_size=EVENTS_PAGE_SIZE):
         """Page through Gamma /events and return up to limit events.
@@ -42,23 +81,7 @@ class PolymarketClient:
         negRiskAugmented flag, so paging events can never truncate a
         group the way a single /markets page could.
         """
-        events = []
-        offset = 0
-        limit = int(limit)
-        page_size = int(page_size)
-        while len(events) < limit:
-            page_limit = min(page_size, limit - len(events))
-            url = ("%s/events?limit=%d&offset=%d&active=true&closed=false"
-                   % (GAMMA_BASE, page_limit, offset))
-            data = self._http.get_json(url)
-            if not isinstance(data, list):
-                raise NormalizeError("gamma events payload is not a list",
-                                     error_type="malformed_payload")
-            events.extend(data)
-            if len(data) < page_limit:
-                break
-            offset += len(data)
-        return events
+        return self._fetch_pages("events", limit, page_size)
 
     def fetch_book(self, token_id):
         url = "%s/book?token_id=%s" % (CLOB_BASE, token_id)
@@ -142,8 +165,13 @@ def normalize_market(market, books_by_token):
         # fields only. They are never used for deviation math: the
         # NegRisk monitor reads best ask and depth from the CLOB book
         # itself, because the two sources can disagree.
-        record["gamma_best_bid"] = market.get("bestBid")
-        record["gamma_best_ask"] = market.get("bestAsk")
+        record["gamma_best_bid"] = finite_or_none(market.get("bestBid"))
+        record["gamma_best_ask"] = finite_or_none(market.get("bestAsk"))
+        # The venue's own time and hash of the book. `timestamp` is only
+        # the local fetch time and cannot show that a book is old.
+        record["source_timestamp"] = epoch_ms_to_iso(
+            book.get("timestamp") if book else None)
+        record["source_hash"] = book.get("hash") if book else None
         records.append(record)
     return records
 

@@ -34,6 +34,10 @@ Adapter-specific extra fields:
   group_slug           (limitless) slug of the parent group container,
                        present on records expanded from a container
   group_title          (limitless) title of the parent group container
+  source_timestamp     (polymarket) the venue's own time for the book
+                       as ISO-8601 UTC, or None when not given
+  source_hash          (polymarket) the venue's own hash of the book,
+                       or None when not given
   gamma_best_bid       (polymarket) Gamma's own best bid indication,
                        reference only, never used for deviation math
   gamma_best_ask       (polymarket) Gamma's own best ask indication,
@@ -50,6 +54,13 @@ Quality flags:
                      market maker, so it has no order book by design;
                      the flag marks that case separately instead of
                      counting it as a failed book fetch
+  MALFORMED_BOOK     the book was fetched but part of it is unreadable:
+                     a side is missing or not a list, or a level has a
+                     price or size that is not a finite number in range.
+                     Unreadable levels are dropped, and a side lost this
+                     way is never reported as empty
+
+Levels with size 0 carry no order. They are dropped without a flag.
 
 Mutually exclusive quality buckets (see classify_bucket):
   Every record lands in exactly one bucket. Priority order:
@@ -57,17 +68,19 @@ Mutually exclusive quality buckets (see classify_bucket):
     2. amm                AMM_MARKET is present (an AMM market has no
                           order book by design, so it is counted in
                           its own bucket, never as an empty book)
-    3. empty_placeholder  EMPTY_BOOK or PLACEHOLDER_PRICE is present
-    4. single_sided       SINGLE_SIDED is present
-    5. two_sided          none of the above: both sides of the book
+    3. malformed          MALFORMED_BOOK is present
+    4. empty_placeholder  EMPTY_BOOK or PLACEHOLDER_PRICE is present
+    5. single_sided       SINGLE_SIDED is present
+    6. two_sided          none of the above: both sides of the book
                           carry a quote. This says nothing about how
                           good the liquidity is; it only records that
                           quotes exist on both sides.
-  The five bucket counts always sum to the total record count. Bucket
+  The six bucket counts always sum to the total record count. Bucket
   counts are reported alongside (not instead of) the per-flag counts,
   which are not mutually exclusive.
 """
 
+import math
 from datetime import datetime, timezone
 
 FLAG_EMPTY_BOOK = "EMPTY_BOOK"
@@ -76,6 +89,7 @@ FLAG_PLACEHOLDER_PRICE = "PLACEHOLDER_PRICE"
 FLAG_CROSSED_BOOK = "CROSSED_BOOK"
 FLAG_BOOK_FETCH_FAILED = "BOOK_FETCH_FAILED"
 FLAG_AMM_MARKET = "AMM_MARKET"
+FLAG_MALFORMED_BOOK = "MALFORMED_BOOK"
 
 BUCKET_TWO_SIDED = "two_sided"
 BUCKET_CLEAN = BUCKET_TWO_SIDED  # backwards-compatible alias
@@ -83,9 +97,10 @@ BUCKET_SINGLE_SIDED = "single_sided"
 BUCKET_EMPTY_PLACEHOLDER = "empty_placeholder"
 BUCKET_FETCH_FAILED = "fetch_failed"
 BUCKET_AMM = "amm"
+BUCKET_MALFORMED = "malformed"
 ALL_BUCKETS = (BUCKET_TWO_SIDED, BUCKET_SINGLE_SIDED,
                BUCKET_EMPTY_PLACEHOLDER, BUCKET_FETCH_FAILED,
-               BUCKET_AMM)
+               BUCKET_AMM, BUCKET_MALFORMED)
 
 
 def classify_bucket(record):
@@ -94,15 +109,18 @@ def classify_bucket(record):
     Priority order (first match wins, so buckets never overlap):
       1. fetch_failed       BOOK_FETCH_FAILED is present
       2. amm                AMM_MARKET is present
-      3. empty_placeholder  EMPTY_BOOK or PLACEHOLDER_PRICE is present
-      4. single_sided       SINGLE_SIDED is present
-      5. two_sided          none of the above
+      3. malformed          MALFORMED_BOOK is present
+      4. empty_placeholder  EMPTY_BOOK or PLACEHOLDER_PRICE is present
+      5. single_sided       SINGLE_SIDED is present
+      6. two_sided          none of the above
     """
     flags = set(record.get("quality_flags") or [])
     if FLAG_BOOK_FETCH_FAILED in flags:
         return BUCKET_FETCH_FAILED
     if FLAG_AMM_MARKET in flags:
         return BUCKET_AMM
+    if FLAG_MALFORMED_BOOK in flags:
+        return BUCKET_MALFORMED
     if FLAG_EMPTY_BOOK in flags or FLAG_PLACEHOLDER_PRICE in flags:
         return BUCKET_EMPTY_PLACEHOLDER
     if FLAG_SINGLE_SIDED in flags:
@@ -113,7 +131,7 @@ def classify_bucket(record):
 def bucket_counts(records):
     """Count records per mutually exclusive bucket.
 
-    The five counts always sum to len(records).
+    The six counts always sum to len(records).
     """
     counts = {name: 0 for name in ALL_BUCKETS}
     for record in records:
@@ -125,28 +143,60 @@ def utc_now_iso():
     return datetime.now(timezone.utc).isoformat()
 
 
+def epoch_ms_to_iso(value):
+    """Epoch milliseconds (int or digit string) as ISO-8601 UTC, or None."""
+    if isinstance(value, bool) or not str(value).isdecimal():
+        return None
+    try:
+        return datetime.fromtimestamp(int(value) / 1000,
+                                      timezone.utc).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def finite_or_none(value):
+    """value unchanged, or None when it is a NaN or infinite float."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
 def _clean_levels(levels):
-    """Validate and sort raw levels. Bids best-first, asks best-first
-    is decided by the caller through the sort key."""
+    """Return (valid levels, malformed) for one raw side of a book.
+
+    malformed is True when the side is not a list or when any level had
+    to be dropped as unreadable. Size 0 and prices of exactly 0 or 1 are
+    readable but are not quotes; they are dropped without marking the
+    side. Sorting is left to the caller.
+    """
+    if not isinstance(levels, (list, tuple)):
+        return [], True
     cleaned = []
-    for lvl in levels or []:
+    malformed = False
+    for lvl in levels:
         try:
             price = float(lvl["price"])
             size = float(lvl["size"])
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
+            malformed = True
             continue
-        if price <= 0 or price >= 1 or size < 0:
+        # NaN fails both comparisons, so it is caught here too.
+        if not (0 <= price <= 1 and 0 <= size < math.inf):
+            malformed = True
             continue
-        cleaned.append({"price": price, "size": size})
-    return cleaned
+        if 0 < price < 1 and size > 0:
+            cleaned.append({"price": price, "size": size})
+    return cleaned, malformed
 
 
 def build_record(platform, market_id, slug, title, outcome, token_id,
                  raw_bids, raw_asks, source, extra_flags=None,
                  placeholder_hint=False, timestamp=None):
     """Assemble one normalized record from raw venue levels."""
-    bids = sorted(_clean_levels(raw_bids), key=lambda x: -x["price"])
-    asks = sorted(_clean_levels(raw_asks), key=lambda x: x["price"])
+    bids, bids_malformed = _clean_levels(raw_bids)
+    asks, asks_malformed = _clean_levels(raw_asks)
+    bids.sort(key=lambda x: -x["price"])
+    asks.sort(key=lambda x: x["price"])
 
     best_bid = bids[0]["price"] if bids else None
     best_ask = asks[0]["price"] if asks else None
@@ -159,19 +209,21 @@ def build_record(platform, market_id, slug, title, outcome, token_id,
         spread = best_ask - best_bid
 
     flags = list(extra_flags or [])
-    if not bids and not asks:
+    if bids_malformed or asks_malformed:
+        flags.append(FLAG_MALFORMED_BOOK)
+    # A side lost to unreadable data is unknown, not empty.
+    bids_empty = not bids and not bids_malformed
+    asks_empty = not asks and not asks_malformed
+    if bids_empty and asks_empty:
         flags.append(FLAG_EMPTY_BOOK)
-    elif not bids or not asks:
+    elif (bids_empty and asks) or (asks_empty and bids):
         flags.append(FLAG_SINGLE_SIDED)
     if best_bid is not None and best_ask is not None and best_bid > best_ask:
         flags.append(FLAG_CROSSED_BOOK)
     # A venue stub price: indications pinned at exactly 0.5 with no real
     # depth behind them. Limitless serves prices [0.5, 0.5] for markets
     # whose book is empty; treat that combination as a placeholder.
-    depth = sum(l["size"] for l in bids) + sum(l["size"] for l in asks)
-    if placeholder_hint and depth == 0:
-        flags.append(FLAG_PLACEHOLDER_PRICE)
-    elif (best_bid == 0.5 and best_ask == 0.5 and depth == 0):
+    if placeholder_hint and bids_empty and asks_empty:
         flags.append(FLAG_PLACEHOLDER_PRICE)
 
     return {

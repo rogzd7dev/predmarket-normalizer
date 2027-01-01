@@ -54,7 +54,12 @@ Two adapters add their own fields on top of the shared schema:
   failure, both null when no request was made), `collateral_decimals`
   (the decimals used for the size conversion), and — for records
   expanded from a group container — `group_slug` and `group_title`.
-- Polymarket records carry `gamma_best_bid` and `gamma_best_ask`:
+- Polymarket records carry `source_timestamp` and `source_hash`: the
+  venue's own time (ISO-8601 UTC) and hash of the book, or null when
+  the venue does not give them. The shared `timestamp` field is only
+  the local fetch time, so use `source_timestamp` to judge how old a
+  book is.
+- Polymarket records also carry `gamma_best_bid` and `gamma_best_ask`:
   Gamma's own top-of-book indications, kept as reference fields only.
   Deviation math never uses them; it reads the CLOB book itself.
 
@@ -73,12 +78,18 @@ Two adapters add their own fields on top of the shared schema:
   market maker, so it has no order book by design. The record is kept
   with empty levels and this flag, and it is not counted as a failed
   book fetch.
+- `MALFORMED_BOOK` — the book was fetched, but part of it is
+  unreadable: a side is missing or not a list, or a level has a price
+  or size that is not a finite number in range. Unreadable levels are
+  dropped, and a side lost this way is never reported as empty.
+
+Levels with size 0 carry no order, so they are dropped without a flag.
 
 ## Quality buckets (mutually exclusive counts)
 
 Alongside the per-flag counts, every snapshot reports
 `quality_bucket_counts`: each record lands in exactly one bucket, so
-the five bucket counts always sum to the total record count. First
+the six bucket counts always sum to the total record count. First
 match wins, in this priority order:
 
 1. `fetch_failed` — `BOOK_FETCH_FAILED` is present.
@@ -86,10 +97,11 @@ match wins, in this priority order:
    by design, so they are counted in their own bucket and never
    mixed into `empty_placeholder`, even though their records carry
    empty levels.
-3. `empty_placeholder` — `EMPTY_BOOK` or `PLACEHOLDER_PRICE` is
+3. `malformed` — `MALFORMED_BOOK` is present.
+4. `empty_placeholder` — `EMPTY_BOOK` or `PLACEHOLDER_PRICE` is
    present (an empty book, with or without the venue stub price).
-4. `single_sided` — `SINGLE_SIDED` is present.
-5. `two_sided` — none of the above (a readable book with quotes on
+5. `single_sided` — `SINGLE_SIDED` is present.
+6. `two_sided` — none of the above (a readable book with quotes on
    both sides; a crossed book also lands here and keeps its
    `CROSSED_BOOK` flag). The `two_sided` bucket only means that
    both sides of the book carry a quote; it does not mean the
@@ -232,7 +244,9 @@ The scan reads Gamma `/events` with pagination (page size 50) and
 groups each event's full markets list, so a group always arrives
 with its complete leg set. The augmented flag is honored from every
 place Gamma exposes it: the market top level, nested `leg.events[*]`
-entries, and the parent event object.
+entries, and the parent event object. Events repeated across pages are
+kept once, by id. A full page with nothing new before the limit is
+reached fails the scan with a `no_progress` error.
 
 Incomplete groups never alert either. A group is incomplete when the
 actual leg count differs from the expected count taken from the
@@ -261,7 +275,12 @@ python3 -m predmarket_normalizer.cli json --in snap.json
 
 Fail-closed contract: any fetch or parse failure prints the error to
 stderr and exits with code 2. No output file is created or modified on
-failure; successful writes are atomic (temp file plus rename).
+failure; successful writes are atomic (temp file plus rename). Output
+is always strict JSON: NaN and infinity are refused, never written.
+
+HTTP 429, HTTP 5xx and network failures are tried up to three times,
+with waits of 1 and 4 seconds or the venue's numeric `Retry-After` when
+that is longer. A `Retry-After` above 60 seconds ends the request.
 
 ## Quick demo (offline)
 
@@ -289,7 +308,7 @@ python3 -W error::ResourceWarning -m unittest discover -s tests
 
 The tests fake only the transport layer (recorded HTTP fixtures);
 all normalization, grouping, fee math and CLI logic under test is
-real. The suite currently contains 73 tests. Continuous integration
+real. The suite currently contains 96 tests. Continuous integration
 runs the same command on Python 3.11 and Python 3.12.
 
 ## Disclaimer

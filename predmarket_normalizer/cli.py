@@ -21,20 +21,26 @@ from .http_client import HttpClient
 from .schema import bucket_counts
 
 
-def _write_json_atomic(path, payload):
+def _dumps(payload):
+    """Serialize completely before anything is written. NaN and infinity
+    raise ValueError, because they are not valid JSON."""
+    return json.dumps(payload, ensure_ascii=False, indent=1,
+                      allow_nan=False) + "\n"
+
+
+def _write_text_atomic(path, text):
     tmp_path = path + ".tmp"
     with open(tmp_path, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False, indent=1)
-        fh.write("\n")
+        fh.write(text)
     os.replace(tmp_path, path)
 
 
 def _emit(payload, out_path):
+    text = _dumps(payload)
     if out_path:
-        _write_json_atomic(out_path, payload)
+        _write_text_atomic(out_path, text)
     else:
-        json.dump(payload, sys.stdout, ensure_ascii=False, indent=1)
-        sys.stdout.write("\n")
+        sys.stdout.write(text)
 
 
 def cmd_snapshot(args):
@@ -75,8 +81,7 @@ def cmd_scan(args):
 def cmd_json(args):
     with open(args.infile, "r", encoding="utf-8") as fh:
         payload = json.load(fh)
-    json.dump(payload, sys.stdout, ensure_ascii=False, indent=1)
-    sys.stdout.write("\n")
+    _emit(payload, None)
     return 0
 
 

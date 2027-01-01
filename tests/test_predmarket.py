@@ -5,6 +5,9 @@ normalization, grouping, fee math and CLI logic under test is real.
 Run with: python3 -W error::ResourceWarning -m unittest discover -s tests
 """
 
+import contextlib
+import http.client
+import io
 import json
 import os
 import sys
@@ -19,6 +22,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from predmarket_normalizer import cli, limitless, negrisk, polymarket, schema
 from predmarket_normalizer.errors import NormalizeError
 from predmarket_normalizer.http_client import HttpClient
+
+
+def setUpModule():
+    # Retries must not slow the suite down.
+    patcher = mock.patch("predmarket_normalizer.http_client.time.sleep")
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 def body(obj):
@@ -290,14 +300,14 @@ class NegRiskTest(unittest.TestCase):
         big_legs = [leg(i, 0.02, gid="0xBIG") for i in range(1, 62)]
         filler = [{"id": "f%d" % i, "slug": "filler-%d" % i,
                    "negRiskAugmented": False, "markets": []}
-                  for i in range(100)]
+                  for i in range(119)]
         big_event = {"id": "big", "slug": "big-event",
                      "negRiskAugmented": False, "markets": big_legs}
-        page3 = [big_event] + filler[:19]
+        page3 = [big_event] + filler[100:]
         routes = {
             "events?limit=50&offset=0": (200, body(filler[:50])),
-            "events?limit=50&offset=50": (200, body(filler[50:])),
-            "events?limit=20&offset=100": (200, body(page3)),
+            "events?limit=50&offset=50": (200, body(filler[50:100])),
+            "events?limit=50&offset=100": (200, body(page3)),
             "book?token_id=": (200, body(clob_book(0.02, 10))),
         }
         http = HttpClient(transport=FakeTransport(routes))
@@ -441,7 +451,8 @@ class BucketCountsTest(unittest.TestCase):
         # failures.
         self.assertEqual(counts, {"two_sided": 2, "single_sided": 1,
                                   "empty_placeholder": 1,
-                                  "fetch_failed": 0, "amm": 1})
+                                  "fetch_failed": 0, "amm": 1,
+                                  "malformed": 0})
         self.assertEqual(sum(counts.values()), 5)
 
 
@@ -1128,6 +1139,257 @@ class ScanRegressionV5Test(unittest.TestCase):
         self.assertEqual(group["sum_best_ask"], 0.55)
         self.assertFalse(group["alert"])
         self.assertEqual(payload["alerts"], 0)
+
+
+def build(bids, asks, **kwargs):
+    return schema.build_record("polymarket", "1", "s", "t", "Yes", "111",
+                               bids, asks, "src", **kwargs)
+
+
+def lvl(price, size):
+    return {"price": price, "size": size}
+
+
+class BookBoundaryTest(unittest.TestCase):
+    """Non-finite numbers, malformed sides and size-0 levels."""
+
+    GOOD_BIDS = [lvl("0.40", "10")]
+    GOOD_ASKS = [lvl("0.45", "10")]
+
+    def test_unreadable_levels_are_dropped_and_flagged(self):
+        bad_levels = [lvl("NaN", "5"), lvl("0.44", "nan"),
+                      lvl("Infinity", "5"), lvl("0.44", "inf"),
+                      lvl("-inf", "5"), lvl("0.44", "-1"), lvl("1.5", "5"),
+                      lvl("-0.1", "5"), lvl("abc", "5"), lvl(None, "5"),
+                      lvl("0.44", 10 ** 400), {"price": "0.44"}, None, "x"]
+        for bad in bad_levels:
+            with self.subTest(level=str(bad)[:40]):
+                rec = build(self.GOOD_BIDS, [bad] + self.GOOD_ASKS)
+                self.assertEqual(rec["best_ask"], 0.45)
+                self.assertEqual(rec["best_ask_size"], 10.0)
+                self.assertEqual(rec["quality_flags"], ["MALFORMED_BOOK"])
+                self.assertEqual(schema.classify_bucket(rec), "malformed")
+                json.dumps(rec, allow_nan=False)
+
+    def test_size_zero_level_is_not_a_quote(self):
+        rec = build(self.GOOD_BIDS, [lvl("0.30", "0")] + self.GOOD_ASKS)
+        self.assertEqual(rec["best_ask"], 0.45)
+        self.assertEqual(len(rec["asks"]), 1)
+        self.assertEqual(rec["quality_flags"], [])
+
+    def test_only_size_zero_levels_is_an_empty_side(self):
+        rec = build(self.GOOD_BIDS, [lvl("0.45", "0")])
+        self.assertEqual(rec["quality_flags"], ["SINGLE_SIDED"])
+        rec = build([lvl("0.5", 0)], [lvl("0.5", 0)])
+        self.assertEqual(rec["quality_flags"], ["EMPTY_BOOK"])
+
+    def test_real_crossed_book_is_still_flagged(self):
+        rec = build([lvl("0.50", "1")], self.GOOD_ASKS)
+        self.assertEqual(rec["quality_flags"], ["CROSSED_BOOK"])
+
+    def test_side_that_is_not_a_list_is_malformed_not_empty(self):
+        for side in (None, "oops", 5, {}):
+            with self.subTest(side=side):
+                both = build(side, side, placeholder_hint=True)
+                self.assertEqual(both["quality_flags"], ["MALFORMED_BOOK"])
+                one = build(side, self.GOOD_ASKS)
+                self.assertEqual(one["quality_flags"], ["MALFORMED_BOOK"])
+                self.assertEqual(one["best_ask"], 0.45)
+
+    def test_malformed_side_next_to_an_empty_side(self):
+        for bids, asks in ((None, []), ([], None)):
+            rec = build(bids, asks)
+            self.assertEqual(rec["quality_flags"], ["MALFORMED_BOOK"])
+
+    def test_malformed_book_through_both_adapters(self):
+        bad = {"bids": None, "asks": "oops"}
+        records = polymarket.snapshot(
+            gamma_http([GAMMA_MARKET], {"111": bad, "222": bad}), limit=5)
+        records += limitless.snapshot(
+            limitless_http([LX_REAL], {"real-mkt": bad}), limit=5)
+        records += limitless.snapshot(
+            limitless_http([LX_REAL], {"real-mkt": {"bids": None,
+                                                    "asks": None}}), limit=5)
+        self.assertEqual(len(records), 4)
+        for rec in records:
+            self.assertEqual(rec["quality_flags"], ["MALFORMED_BOOK"])
+        self.assertEqual(schema.bucket_counts(records)["malformed"], 4)
+
+    def test_negrisk_ignores_unusable_asks(self):
+        for asks in (None, 5, "oops", {}, [None], [lvl("NaN", "5")],
+                     [lvl("0.4", "0")], [lvl("0.4", 10 ** 400)]):
+            with self.subTest(asks=str(asks)[:40]):
+                self.assertIsNone(negrisk.best_ask_level({"asks": asks}))
+        for value in ("NaN", float("inf"), 0, 1):
+            self.assertIsNone(negrisk.leg_best_ask_gamma({"bestAsk": value}))
+
+
+class SourceMetadataTest(unittest.TestCase):
+    def _record(self, **extra):
+        book = dict(CLOB_BOOK, **extra)
+        return polymarket.normalize_market(
+            GAMMA_MARKET, {"111": book, "222": None})
+
+    def test_venue_time_and_hash_are_kept(self):
+        rec, failed = self._record(timestamp="1767225600123", hash="abc")
+        self.assertEqual(rec["source_timestamp"],
+                         "2026-01-01T00:00:00.123000+00:00")
+        self.assertEqual(rec["source_hash"], "abc")
+        self.assertIsNone(failed["source_timestamp"])
+        self.assertIsNone(failed["source_hash"])
+
+    def test_unusable_venue_time_is_none(self):
+        for value in (None, "", "soon", "-5", True, 1.5, 10 ** 30):
+            with self.subTest(value=value):
+                rec = self._record(timestamp=value)[0]
+                self.assertIsNone(rec["source_timestamp"])
+
+
+class RetryTest(unittest.TestCase):
+    def _get(self, *responses):
+        """Return (result or NormalizeError, number of calls, waits)."""
+        queue = list(responses)
+        calls, waits = [], []
+
+        def transport(url, timeout):
+            calls.append(url)
+            item = queue.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        client = HttpClient(transport=transport, sleep=waits.append)
+        try:
+            result = client.get_json("u")
+        except NormalizeError as exc:
+            result = exc
+        self.assertEqual(queue, [])
+        return result, len(calls), waits
+
+    OK = (200, b"{}")
+
+    def test_transient_failures_are_retried(self):
+        network = NormalizeError("down", error_type="network_error")
+        for failure in ((429, b""), (500, b""), (503, b""), network):
+            with self.subTest(failure=str(failure)):
+                self.assertEqual(self._get(failure, self.OK),
+                                 ({}, 2, [1.0]))
+
+    def test_gives_up_after_three_attempts(self):
+        result, _, waits = self._get(*[(429, b"")] * 3)
+        self.assertEqual(result.status_code, 429)
+        self.assertEqual(waits, [1.0, 4.0])
+        down = NormalizeError("down", error_type="network_error")
+        result, _, waits = self._get(down, down, down)
+        self.assertEqual(result.error_type, "network_error")
+        self.assertEqual(waits, [1.0, 4.0])
+
+    def test_final_answers_are_not_retried(self):
+        for response in ((404, b""), (400, b""), (200, b"not json")):
+            with self.subTest(response=response):
+                self.assertEqual(self._get(response)[1], 1)
+
+    def test_retry_after_is_respected(self):
+        def limited(value):
+            return 429, b"", {"Retry-After": value}
+        self.assertEqual(self._get(limited("7"), self.OK)[2], [7.0])
+        self.assertEqual(self._get(limited("0"), self.OK)[2], [1.0])
+        self.assertEqual(self._get(limited("soon"), self.OK)[2], [1.0])
+        # Longer than we are willing to wait: stop instead of asking early.
+        result, calls, waits = self._get(limited("3600"))
+        self.assertEqual((result.status_code, calls, waits), (429, 1, []))
+
+    def test_connection_cut_mid_body_is_a_network_error(self):
+        broken = mock.MagicMock()
+        broken.__enter__.return_value.read.side_effect = \
+            http.client.IncompleteRead(b"{")
+        with mock.patch.object(urllib.request, "urlopen",
+                               return_value=broken):
+            with self.assertRaises(NormalizeError) as ctx:
+                HttpClient(sleep=lambda s: None).get_json("http://x/")
+        self.assertEqual(ctx.exception.error_type, "network_error")
+
+    def test_nan_literal_is_not_valid_json(self):
+        result = self._get((200, b'{"price": NaN}'))[0]
+        self.assertEqual(result.error_type, "malformed_json")
+
+
+class EventPagingTest(unittest.TestCase):
+    def _fetch(self, pages, limit, page_size=2):
+        urls = []
+
+        def transport(url, timeout):
+            urls.append(url)
+            return 200, body(pages[len(urls) - 1])
+
+        client = polymarket.PolymarketClient(HttpClient(transport=transport))
+        return client.fetch_events(limit=limit, page_size=page_size), urls
+
+    def test_event_repeated_by_page_drift_is_kept_once(self):
+        a, b, c, d = ({"id": i} for i in "abcd")
+        events, urls = self._fetch([[a, b], [b, c], [d]], limit=10)
+        self.assertEqual(events, [a, b, c, d])
+        self.assertEqual(len(urls), 3)
+
+    def test_result_never_exceeds_the_limit(self):
+        a, b, c, d = ({"id": i} for i in "abcd")
+        events, _ = self._fetch([[a, b], [c, d]], limit=3)
+        self.assertEqual(events, [a, b, c])
+
+    def test_repeating_page_fails_instead_of_looping(self):
+        page = [{"id": "a"}, {"id": "b"}]
+        with self.assertRaises(NormalizeError) as ctx:
+            self._fetch([page, page], limit=10)
+        self.assertEqual(ctx.exception.error_type, "no_progress")
+
+    def test_more_than_one_page_of_markets_is_fetched(self):
+        # Gamma silently returns 100 markets however many are asked for.
+        markets = [{"id": str(i)} for i in range(250)]
+        urls = []
+
+        def transport(url, timeout):
+            urls.append(url)
+            offset = int(url.split("offset=")[1].split("&")[0])
+            return 200, body(markets[offset:offset + 100])
+
+        client = polymarket.PolymarketClient(HttpClient(transport=transport))
+        self.assertEqual(client.fetch_markets(limit=230, neg_risk_only=True),
+                         markets[:230])
+        self.assertEqual(len(urls), 3)
+        self.assertTrue(all("limit=100&" in u and "neg_risk=true" in u
+                            for u in urls))
+
+    def test_entries_without_id_are_never_merged(self):
+        events, _ = self._fetch([[{}, {}], [{}]], limit=10)
+        self.assertEqual(len(events), 3)
+
+
+class JsonOutputTest(unittest.TestCase):
+    def _run(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(list(argv))
+        return code, out.getvalue()
+
+    def test_nan_is_refused_with_nothing_written(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "in.json")
+            with open(src, "w", encoding="utf-8") as fh:
+                fh.write('{"a": 1, "b": NaN}')
+            self.assertEqual(self._run("json", "--in", src), (2, ""))
+            with self.assertRaises(ValueError):
+                cli._emit({"b": float("nan")}, os.path.join(tmp, "o.json"))
+            self.assertEqual(os.listdir(tmp), ["in.json"])
+
+    def test_one_overflowing_reference_price_does_not_lose_the_snapshot(self):
+        # 1e999 is valid JSON text that Python reads as infinity.
+        raw = body([GAMMA_MARKET]).replace(b"0.41", b"1e999")
+        client = HttpClient(transport=FakeTransport({
+            "gamma-api": (200, raw), "book?": (200, body(CLOB_BOOK))}))
+        with mock.patch.object(cli, "HttpClient", return_value=client):
+            code, text = self._run("snapshot", "--platform", "polymarket")
+        self.assertEqual(code, 0)
+        self.assertIsNone(json.loads(text)["records"][0]["gamma_best_ask"])
 
 
 if __name__ == "__main__":
